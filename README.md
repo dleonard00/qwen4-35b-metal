@@ -1,4 +1,4 @@
-# qwen4-metal
+# qwen4-35b-metal
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
@@ -10,7 +10,7 @@ A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server fo
 
 All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac Studio (512 GB unified memory), comparing our previous 32-slot engine baseline against the latest 64-slot release:
 
-| Benchmark | Previous Engine (32 Slots) | `qwen4-metal` (64 Slots) | Improvement |
+| Benchmark | Previous Engine (32 Slots) | `qwen4-35b-metal` (64 Slots) | Improvement |
 | :--- | ---: | ---: | :--- |
 | **Single-User Speed (6-prompt median)** | 142.3 tokens/s | **142.4 tokens/s** (159.0 peak) | **100% bit-exact** (6/6 checksum match) |
 | **Single-User Creative (temperature 0.6)** | 135.2 tokens/s | **138.0 tokens/s** (167.2 peak) | **+2.1% faster**, exact speculative sampling |

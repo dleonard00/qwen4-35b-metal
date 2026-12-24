@@ -41,7 +41,7 @@
   <rect x="28" y="72" width="12" height="12" rx="3" fill="url(#baseGrad)"/>
   <text x="46" y="82" class="font legend">Previous Engine (32 Slots)</text>
   <rect x="238" y="72" width="12" height="12" rx="3" fill="url(#accentGrad)"/>
-  <text x="256" y="82" class="font legend">qwen4-metal (64 Slots)</text>
+  <text x="256" y="82" class="font legend">qwen4-35b-metal (64 Slots)</text>
   <line x1="28" y1="100" x2="832" y2="100" stroke="#1e293b" stroke-width="1"/>
   <text x="28" y="134" class="font row-label">4K Prompt Reading</text>
   <text x="28" y="152" class="font row-sub">Cold prompt prefill</text>

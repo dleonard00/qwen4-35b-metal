@@ -1,5 +1,5 @@
 [project]
-name = "qwen4-metal"
+name = "qwen4-35b-metal"
 version = "0.2.0"
 description = "Bare-metal C++20 / Metal 4.1 + NAX inference engine for Qwen4-35B-A3B (BF16 + MTP)"
 requires-python = ">=3.11"
