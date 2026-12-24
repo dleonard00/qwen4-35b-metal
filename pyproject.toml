@@ -1,0 +1,15 @@
+[project]
+name = "qwen4-metal"
+version = "0.2.0"
+description = "Bare-metal C++20 / Metal 4.1 + NAX inference engine for Qwen4-35B-A3B (BF16 + MTP)"
+requires-python = ">=3.11"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "transformers>=4.50.0",
+    "tokenizers>=0.21.0",
+    "tiktoken>=0.8.0",
+    "jinja2>=3.1.0",
+]
