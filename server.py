@@ -256,7 +256,7 @@ def build_app(scheduler: Scheduler, tokenizer: Any, model_name: str) -> FastAPI:
                     if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
                         raise HTTPException(
                             status_code=400,
-                            detail="qwen4-metal bare-metal engine is text-only; use oMLX backend for multimodal vision requests.",
+                            detail="qwen4-metal bare-metal engine is text-only; multimodal image inputs are unsupported.",
                         )
                 # Flatten text parts
                 m["content"] = "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
@@ -622,7 +622,7 @@ def main():
     ap.add_argument("--mtp-depth", type=int, default=3)
     ap.add_argument("--v-draft", type=int, default=98304)
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8097)
+    ap.add_argument("--port", type=int, default=8127)
     args = ap.parse_args()
 
     t0 = time.perf_counter()
