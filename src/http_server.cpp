@@ -9,6 +9,7 @@
 // ============================================================================
 #include "tiktoken_detok.hpp"
 #include "metal_bridge.h"
+#include "mm_sidecar_client.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -40,15 +41,28 @@ extern "C" {
 void* q4m_create(const char* model_dir, const char* metallib_path, uint32_t max_ctx);
 void q4m_destroy(void* handle);
 int32_t q4m_max_slots();
+uint32_t q4m_max_ctx(void* handle);
+int32_t q4m_can_admit(void* handle, uint32_t need_toks);
 void q4m_get_stats(void* handle, uint64_t* cycles, uint64_t* proposed, uint64_t* accepted, uint64_t* emitted);
-int32_t q4m_slot_prefill(
+int32_t q4m_slot_prefill_ex(
     void* handle, int32_t slot,
     const int32_t* prompt_ids, uint32_t prompt_len,
+    uint32_t max_new_tokens,
     float temp, int32_t top_k, float top_p, uint64_t seed,
     uint32_t* cached_tokens_out, double* prefill_ms_out, int32_t* first_tok_out
 );
-int32_t q4m_batch_prefill_cold(
-    void* handle, const int32_t* slot_ids, const int32_t* prompt_flat, const uint32_t* lens, int32_t B,
+int32_t q4m_slot_prefill_mm(
+    void* handle, int32_t slot,
+    const int32_t* prompt_ids, uint32_t prompt_len,
+    const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+    const int32_t* position_ids_3d, int32_t has_pos3d, int32_t mrope_delta,
+    uint32_t max_new_tokens,
+    float temp, int32_t top_k, float top_p, uint64_t seed,
+    double* prefill_ms_out, int32_t* first_tok_out
+);
+int32_t q4m_batch_prefill_cold_ex(
+    void* handle, const int32_t* slot_ids, const int32_t* prompt_flat, const uint32_t* lens,
+    const uint32_t* max_new_arr, int32_t B,
     const float* temps, const int32_t* top_ks, const float* top_ps, const uint64_t* seeds,
     int32_t* first_toks_out, double* prefill_ms_out
 );
@@ -278,6 +292,7 @@ public:
         size_t rem = req.size();
         while (rem > 0) {
             ssize_t w = write(to_fd_, p, rem);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { ParsedReq r; r.error = "tokenizer pipe write failed"; return r; }
             p += w; rem -= (size_t)w;
         }
@@ -352,6 +367,14 @@ struct TokEvent {
 
 struct ActiveReq {
     std::vector<int32_t> prompt_ids;
+    // Multimodal payload (populated ONLY when is_mm == true; 0 bytes for text-only!)
+    bool is_mm = false;
+    std::vector<int32_t>  mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    bool has_position_ids_3d = false;
+    std::vector<int32_t>  position_ids_3d;
+    int32_t mrope_delta = 0;
+
     int max_tokens = 512;
     float temperature = 0.6f;
     int top_k = 20;
@@ -391,12 +414,23 @@ struct ActiveReq {
         q.pop_front();
         return ev;
     }
+
+    bool pop_wait(TokEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
+        out = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
 };
 
 class Scheduler {
 public:
     void* handle_ = nullptr;
     int max_slots_ = 8;
+    uint32_t max_ctx_ = 1048576;
     int mtp_depth_ = 3;
     uint32_t v_draft_ = 98304;
     std::atomic<bool> stop_{false};
@@ -410,6 +444,7 @@ public:
     void start(void* handle, int mtp_depth, uint32_t v_draft) {
         handle_ = handle;
         max_slots_ = q4m_max_slots();
+        max_ctx_ = q4m_max_ctx(handle);
         mtp_depth_ = mtp_depth;
         v_draft_ = v_draft;
         worker_ = std::thread([this]() { run_loop(); });
@@ -466,18 +501,40 @@ private:
         int avail = max_slots_ - (int)active.size();
         if (avail <= 0) return;
 
+        auto req_need_toks = [&](const ActiveReq& req) -> uint32_t {
+            uint64_t need = (uint64_t)req.prompt_ids.size() + (uint64_t)std::max(1, req.max_tokens) + 128ull;
+            return (uint32_t)std::min<uint64_t>(max_ctx_, need);
+        };
+
         uint32_t batch_toks = 0;
         {
             std::lock_guard<std::mutex> lk(p_mu_);
             while (!pending_.empty() && (int)(batch_cands.size() + single_cands.size()) < avail) {
-                auto req = std::move(pending_.front());
+                auto& front = pending_.front();
+                if (front->cancelled.load(std::memory_order_relaxed)) {
+                    auto req = std::move(front);
+                    pending_.pop_front();
+                    req->finish_reason = "stop";
+                    req->push_done("stop", (int)req->prompt_ids.size(), 0, 0);
+                    continue;
+                }
+                uint32_t need = req_need_toks(*front);
+                if (!q4m_can_admit(handle_, need)) {
+                    // Elastic KV pool currently lacks a contiguous span of `need` tokens;
+                    // wait cleanly without starving this head-of-line request!
+                    break;
+                }
+                auto req = std::move(front);
                 pending_.pop_front();
                 size_t pl = req->prompt_ids.size();
-                if (pl >= 17 && pl <= 255 && batch_toks + (uint32_t)pl + 2u * ((uint32_t)batch_cands.size() + 1u) <= 6144u) {
+                if (!req->is_mm && pl >= 17 && pl <= 255 && req->max_tokens <= 3600 &&
+                    batch_toks + (uint32_t)pl + 2u * ((uint32_t)batch_cands.size() + 1u) <= 6144u) {
                     batch_toks += (uint32_t)pl;
                     batch_cands.push_back(std::move(req));
                 } else {
                     single_cands.push_back(std::move(req));
+                    // Re-check elastic KV pool after single prefill if it is large (> 4K)
+                    if (need > 4096u) break;
                 }
             }
         }
@@ -486,7 +543,7 @@ private:
         if (batch_cands.size() >= 2) {
             int B = (int)batch_cands.size();
             std::vector<int32_t> sids(B), flat_ids;
-            std::vector<uint32_t> lens(B);
+            std::vector<uint32_t> lens(B), max_news(B);
             std::vector<float> temps(B), top_ps(B);
             std::vector<int32_t> top_ks(B), first_toks(B, 0);
             std::vector<uint64_t> seeds(B);
@@ -501,6 +558,7 @@ private:
                 batch_cands[b]->slot = free_slot;
                 active[free_slot] = batch_cands[b];
                 lens[b] = (uint32_t)batch_cands[b]->prompt_ids.size();
+                max_news[b] = (uint32_t)std::max(1, batch_cands[b]->max_tokens);
                 flat_ids.insert(flat_ids.end(), batch_cands[b]->prompt_ids.begin(), batch_cands[b]->prompt_ids.end());
                 temps[b] = batch_cands[b]->temperature;
                 top_ks[b] = batch_cands[b]->top_k;
@@ -508,8 +566,8 @@ private:
                 seeds[b] = batch_cands[b]->seed;
             }
             double pms = 0.0;
-            int32_t rc = q4m_batch_prefill_cold(
-                handle_, sids.data(), flat_ids.data(), lens.data(), B,
+            int32_t rc = q4m_batch_prefill_cold_ex(
+                handle_, sids.data(), flat_ids.data(), lens.data(), max_news.data(), B,
                 temps.data(), top_ks.data(), top_ps.data(), seeds.data(),
                 first_toks.data(), &pms
             );
@@ -531,35 +589,77 @@ private:
         }
 
         for (auto& req : single_cands) {
+            uint32_t need = req_need_toks(*req);
+            if (!q4m_can_admit(handle_, need)) {
+                std::lock_guard<std::mutex> lk(p_mu_);
+                pending_.push_front(std::move(req));
+                break;
+            }
             int free_slot = -1;
             for (int s = 0; s < max_slots_; ++s) {
                 if (active.find(s) == active.end()) { free_slot = s; break; }
             }
-            if (free_slot < 0) break;
+            if (free_slot < 0) {
+                std::lock_guard<std::mutex> lk(p_mu_);
+                pending_.push_front(std::move(req));
+                break;
+            }
             req->slot = free_slot;
             active[free_slot] = req;
 
             uint32_t cached = 0;
             double pms = 0.0;
             int32_t first_tok = 0;
-            int32_t rc = q4m_slot_prefill(
-                handle_, free_slot,
-                req->prompt_ids.data(), (uint32_t)req->prompt_ids.size(),
-                req->temperature, req->top_k, req->top_p, req->seed,
-                &cached, &pms, &first_tok
-            );
+            int32_t rc = 0;
+            if (req->is_mm) {
+                rc = q4m_slot_prefill_mm(
+                    handle_, free_slot,
+                    req->prompt_ids.data(), (uint32_t)req->prompt_ids.size(),
+                    req->mm_positions.empty() ? nullptr : req->mm_positions.data(),
+                    req->mm_embeds_bf16.empty() ? nullptr : req->mm_embeds_bf16.data(),
+                    (uint32_t)req->mm_positions.size(),
+                    req->has_position_ids_3d ? req->position_ids_3d.data() : nullptr,
+                    req->has_position_ids_3d ? 1 : 0,
+                    req->mrope_delta,
+                    (uint32_t)std::max(1, req->max_tokens),
+                    req->temperature, req->top_k, req->top_p, req->seed,
+                    &pms, &first_tok
+                );
+                // Free large multimodal buffers immediately after prefill!
+                std::vector<uint16_t>().swap(req->mm_embeds_bf16);
+                std::vector<int32_t>().swap(req->mm_positions);
+                std::vector<int32_t>().swap(req->position_ids_3d);
+                std::fprintf(stderr, "[prefill_mm] slot=%d pt=%zu mrope_delta=%d gpu_ms=%.1f\n",
+                             free_slot, req->prompt_ids.size(), req->mrope_delta, pms);
+            } else {
+                rc = q4m_slot_prefill_ex(
+                    handle_, free_slot,
+                    req->prompt_ids.data(), (uint32_t)req->prompt_ids.size(),
+                    (uint32_t)std::max(1, req->max_tokens),
+                    req->temperature, req->top_k, req->top_p, req->seed,
+                    &cached, &pms, &first_tok
+                );
+            }
+            if (rc == -2) {
+                // KV pool busy: put back at front of queue cleanly!
+                active.erase(free_slot);
+                req->slot = -1;
+                std::lock_guard<std::mutex> lk(p_mu_);
+                pending_.push_front(std::move(req));
+                break;
+            }
             if (rc != 0) {
                 req->finish_reason = "error";
                 finish_req(req, active);
                 continue;
             }
-            if (req->prompt_ids.size() >= 512) {
+            if (!req->is_mm && req->prompt_ids.size() >= 512) {
                 std::fprintf(stderr, "[prefill] slot=%d pt=%zu cached=%u gpu_ms=%.1f\n",
                              free_slot, req->prompt_ids.size(), cached, pms);
             }
             req->cached_tokens = cached;
             bool finished_now = emit_tok(*req, first_tok);
-            if (req->prompt_ids.size() >= 512 && req->temperature <= 0.0f && cached < req->prompt_ids.size()) {
+            if (!req->is_mm && req->prompt_ids.size() >= 512 && req->temperature <= 0.0f && cached < req->prompt_ids.size()) {
                 q4m_save_exact_prefix(handle_, free_slot);
             }
             if (finished_now) {
@@ -648,10 +748,15 @@ private:
                 auto req = it->second;
                 int rem = req->max_tokens - req->gen_count;
                 q4m_step_c1(handle_, slot, rem, mtp_depth_, v_draft_, emitted_c1, &emitted_cnt);
-                for (int i = 0; i < emitted_cnt; ++i) {
-                    if (emit_tok(*req, emitted_c1[i])) {
-                        finish_req(req, active);
-                        break;
+                if (emitted_cnt <= 0) {
+                    req->finish_reason = "length";
+                    finish_req(req, active);
+                } else {
+                    for (int i = 0; i < emitted_cnt; ++i) {
+                        if (emit_tok(*req, emitted_c1[i])) {
+                            finish_req(req, active);
+                            break;
+                        }
                     }
                 }
             } else {
@@ -663,6 +768,11 @@ private:
                     if (it == active.end()) continue;
                     auto req = it->second;
                     int cnt = cnts_batch[i];
+                    if (cnt <= 0) {
+                        req->finish_reason = "length";
+                        finish_req(req, active);
+                        continue;
+                    }
                     for (int k = 0; k < cnt; ++k) {
                         if (emit_tok(*req, emitted_batch[i * 4 + k])) {
                             finish_req(req, active);
@@ -735,8 +845,10 @@ struct ServerCtx {
     void* handle = nullptr;
     qwen4::TiktokenDetokenizer detok;
     TokenizerPool tok_pipe;
+    std::unique_ptr<mm_sidecar::Client> mm_client; // Lazy — 0 boot cost & 0 RSS for text-only!
     Scheduler sched;
     std::string model_name = "Qwen4-35B-A3B";
+    uint32_t max_ctx = 1048576;
 };
 
 static std::atomic<bool> g_shutdown{false};
@@ -747,15 +859,18 @@ static void handle_sig(int) {
     if (g_listen_fd >= 0) close(g_listen_fd);
 }
 
+static constexpr size_t MAX_HTTP_BODY_BYTES = 256ull * 1024ull * 1024ull; // 256 MiB for multi-image/1M prompts
+
 static bool read_http_request(int fd, std::string& rem_buf, std::string& method, std::string& path,
-                              std::string& body, bool& keep_alive) {
-    char tmp[8192];
+                              std::string& body, bool& keep_alive, bool& too_large) {
+    too_large = false;
+    char tmp[16384];
     size_t hdr_end = std::string::npos;
     while ((hdr_end = rem_buf.find("\r\n\r\n")) == std::string::npos) {
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
         rem_buf.append(tmp, (size_t)n);
-        if (rem_buf.size() > 64 * 1024 * 1024) return false;
+        if (rem_buf.size() > 1024 * 1024) return false; // 1 MiB header limit
     }
     std::string hdr = rem_buf.substr(0, hdr_end);
     size_t sp1 = hdr.find(' ');
@@ -790,7 +905,16 @@ static bool read_http_request(int fd, std::string& rem_buf, std::string& method,
         pos = nl;
     }
 
+    if (content_len > MAX_HTTP_BODY_BYTES) {
+        too_large = true;
+        keep_alive = false;
+        return false;
+    }
+
     size_t body_start = hdr_end + 4;
+    if (rem_buf.capacity() < body_start + content_len) {
+        rem_buf.reserve(body_start + content_len);
+    }
     while (rem_buf.size() < body_start + content_len) {
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
@@ -1200,7 +1324,7 @@ struct ToolStreamFilter {
 static void handle_client(int fd, ServerCtx* srv) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval tv{300, 0};
+    struct timeval tv{1800, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -1208,20 +1332,30 @@ static void handle_client(int fd, ServerCtx* srv) {
     while (!g_shutdown.load()) {
         std::string method, path, body;
         bool keep_alive = true;
-        if (!read_http_request(fd, rem_buf, method, path, body, keep_alive)) break;
+        bool too_large = false;
+        if (!read_http_request(fd, rem_buf, method, path, body, keep_alive, too_large)) {
+            if (too_large) {
+                send_json_resp(fd, 413, "Payload Too Large",
+                               "{\"error\":{\"message\":\"request body exceeds 256 MiB limit\",\"type\":\"invalid_request_error\"}}",
+                               false);
+            }
+            break;
+        }
 
         if (method == "GET" && path == "/health") {
             uint64_t cyc = 0, prop = 0, acc = 0, em = 0;
             q4m_get_stats(srv->handle, &cyc, &prop, &acc, &em);
             double mean_em = cyc ? (double)em / (double)cyc : 0.0;
             double acc_pct = prop ? 100.0 * (double)acc / (double)prop : 0.0;
-            char buf[512];
+            char buf[640];
             std::snprintf(
                 buf, sizeof(buf),
                 "{\"status\":\"ok\",\"engine\":\"qwen4-metal\",\"model\":\"%s\",\"slots\":%d,"
+                "\"max_ctx\":%u,\"vision\":true,"
                 "\"mtp\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
                 "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
                 json_escape(srv->model_name).c_str(), srv->sched.max_slots_,
+                srv->max_ctx,
                 (unsigned long long)cyc, (unsigned long long)prop,
                 (unsigned long long)acc, (unsigned long long)em,
                 mean_em, acc_pct
@@ -1246,16 +1380,70 @@ static void handle_client(int fd, ServerCtx* srv) {
         const char* ep = (path == "/v1/completions") ? "completions" :
                          (path == "/v1/messages")    ? "anthropic"   : "chat";
         srv->sched.inflight_http_.fetch_add(1, std::memory_order_relaxed);
-        ParsedReq pr = srv->tok_pipe.parse(ep, body);
-        if (!pr.ok || pr.ids.empty()) {
+        ParsedReq pr;
+        auto req = std::make_shared<ActiveReq>();
+
+        if (mm_sidecar::has_multimodal_content(body)) {
+            if (path == "/v1/completions") {
+                srv->sched.inflight_http_.fetch_sub(1, std::memory_order_relaxed);
+                send_json_resp(fd, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"multimodal inputs require /v1/chat/completions or /v1/messages\",\"type\":\"invalid_request_error\"}}",
+                               keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+            mm_sidecar::MMResult mm = srv->mm_client->encode_raw_request(body, path.c_str());
+            if (!mm.ok || mm.input_ids.empty()) {
+                srv->sched.inflight_http_.fetch_sub(1, std::memory_order_relaxed);
+                std::string err = "{\"error\":{\"message\":\"" + json_escape(mm.error.empty() ? "multimodal encode failed" : mm.error) + "\",\"type\":\"invalid_request_error\"}}";
+                send_json_resp(fd, 400, "Bad Request", err, keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+            pr.ok = true;
+            pr.ids = std::move(mm.input_ids);
+            pr.in_think = mm.parsed.in_thinking;
+            pr.stream = mm.parsed.stream;
+            pr.max_tokens = mm.parsed.max_tokens;
+            pr.temperature = mm.parsed.temperature;
+            pr.top_p = mm.parsed.top_p;
+            pr.top_k = mm.parsed.top_k;
+            pr.seed = mm.parsed.has_seed
+                          ? mm.parsed.seed
+                          : (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+            pr.model = mm.parsed.model.empty() ? srv->model_name : mm.parsed.model;
+            pr.stop = std::move(mm.parsed.stop_strings);
+
+            req->is_mm = (mm.num_mm_tokens > 0 || mm.has_position_ids_3d);
+            req->mm_positions = std::move(mm.mm_positions);
+            req->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+            req->has_position_ids_3d = mm.has_position_ids_3d;
+            req->position_ids_3d = std::move(mm.position_ids_3d);
+            req->mrope_delta = mm.mrope_delta;
+        } else {
+            pr = srv->tok_pipe.parse(ep, body);
+            if (!pr.ok || pr.ids.empty()) {
+                srv->sched.inflight_http_.fetch_sub(1, std::memory_order_relaxed);
+                std::string err = "{\"error\":{\"message\":\"" + json_escape(pr.error.empty() ? "empty prompt" : pr.error) + "\",\"type\":\"invalid_request_error\"}}";
+                send_json_resp(fd, 400, "Bad Request", err, keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+        }
+
+        if (pr.ids.size() >= srv->max_ctx) {
             srv->sched.inflight_http_.fetch_sub(1, std::memory_order_relaxed);
-            std::string err = "{\"error\":{\"message\":\"" + json_escape(pr.error.empty() ? "empty prompt" : pr.error) + "\"}}";
+            std::string err = "{\"error\":{\"message\":\"prompt_tokens (" + std::to_string(pr.ids.size()) +
+                              ") must be less than max_ctx (" + std::to_string(srv->max_ctx) +
+                              ")\",\"type\":\"invalid_request_error\"}}";
             send_json_resp(fd, 400, "Bad Request", err, keep_alive);
             if (!keep_alive) break;
             continue;
         }
+        uint32_t avail_out = srv->max_ctx - (uint32_t)pr.ids.size();
+        if (pr.max_tokens < 1) pr.max_tokens = 1;
+        if ((uint32_t)pr.max_tokens > avail_out) pr.max_tokens = (int)avail_out;
 
-        auto req = std::make_shared<ActiveReq>();
         req->prompt_ids = std::move(pr.ids);
         req->max_tokens = pr.max_tokens;
         req->temperature = pr.temperature;
@@ -1320,7 +1508,13 @@ static void handle_client(int fd, ServerCtx* srv) {
                 if (!ok_sock) req->cancelled.store(true);
                 std::string fr = "length";
                 while (true) {
-                    TokEvent ev = req->pop();
+                    TokEvent ev;
+                    while (!req->pop_wait(ev, 5000)) {
+                        if (ok_sock && !send_chunk(fd, ": keep-alive\n\n")) {
+                            ok_sock = false;
+                            req->cancelled.store(true);
+                        }
+                    }
                     if (!ev.is_done) {
                         pending_bytes.append(srv->detok.token_bytes(ev.tok_id));
                         std::string piece = qwen4::TiktokenDetokenizer::flush_utf8(pending_bytes, false);
@@ -1436,7 +1630,13 @@ static void handle_client(int fd, ServerCtx* srv) {
                 };
                 std::string fr = "length";
                 while (true) {
-                    TokEvent ev = req->pop();
+                    TokEvent ev;
+                    while (!req->pop_wait(ev, 5000)) {
+                        if (ok_sock && !send_chunk(fd, ": keep-alive\n\n")) {
+                            ok_sock = false;
+                            req->cancelled.store(true);
+                        }
+                    }
                     if (!ev.is_done) {
                         if (ev.tok_id == TOK_THINK_OPEN) { in_think = true; continue; }
                         if (ev.tok_id == TOK_THINK_CLOSE) {
@@ -1563,7 +1763,13 @@ static void handle_client(int fd, ServerCtx* srv) {
                 };
                 std::string fr = "length";
                 while (true) {
-                    TokEvent ev = req->pop();
+                    TokEvent ev;
+                    while (!req->pop_wait(ev, 5000)) {
+                        if (ok_sock && !send_chunk(fd, ": keep-alive\n\n")) {
+                            ok_sock = false;
+                            req->cancelled.store(true);
+                        }
+                    }
                     if (!ev.is_done) {
                         if (ev.tok_id == TOK_THINK_OPEN) { in_think = true; continue; }
                         if (ev.tok_id == TOK_THINK_CLOSE) {
@@ -1642,7 +1848,7 @@ int main(int argc, char** argv) {
     std::string metallib = "build/qwen4.metallib";
     std::string py_bin = ".venv/bin/python";
     std::string helper_script = "tokenizer_helper.py";
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 1048576;
     int mtp_depth = 3;
     uint32_t v_draft = 98304;
 
@@ -1667,6 +1873,11 @@ int main(int argc, char** argv) {
 
     ServerCtx srv;
     srv.model_name = model_name;
+    {
+        mm_sidecar::Config mm_cfg;
+        mm_cfg.model_dir = model_dir;
+        srv.mm_client = std::make_unique<mm_sidecar::Client>(mm_cfg);
+    }
 
     // Move 37 R4: 3-Way Parallel Cold Start (TiktokenDetok || tokenizer_helper.py || q4m_create!)
     bool detok_ok = false, tok_ok = false;
@@ -1684,6 +1895,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    srv.max_ctx = q4m_max_ctx(srv.handle);
     srv.sched.start(srv.handle, mtp_depth, v_draft);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1700,8 +1912,8 @@ int main(int argc, char** argv) {
     g_listen_fd = lfd;
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[qwen4-http] Ready on http://%s:%d in %.2fs (slots=%d, max_ctx=%u, mtp_depth=%d, v_draft=%u)\n",
-                 host.c_str(), port, dt, srv.sched.max_slots_, max_ctx, mtp_depth, v_draft);
+    std::fprintf(stderr, "[qwen4-http] Ready on http://%s:%d in %.2fs (slots=%d, max_ctx=%u, vision=lazy-sidecar, mtp_depth=%d, v_draft=%u)\n",
+                 host.c_str(), port, dt, srv.sched.max_slots_, srv.max_ctx, mtp_depth, v_draft);
 
     while (!g_shutdown.load()) {
         int cfd = accept(lfd, nullptr, nullptr);
@@ -1713,6 +1925,7 @@ int main(int argc, char** argv) {
     }
 
     srv.sched.stop();
+    if (srv.mm_client) srv.mm_client->stop();
     srv.tok_pipe.stop();
     q4m_destroy(srv.handle);
     return 0;

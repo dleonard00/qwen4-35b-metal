@@ -40,7 +40,7 @@ STOP_IDS = {EOS_IM_END, EOS_EOT}
 
 
 class Qwen4MetalLib:
-    def __init__(self, dylib_path: str, model_dir: str, metallib_path: str, max_ctx: int = 24576):
+    def __init__(self, dylib_path: str, model_dir: str, metallib_path: str, max_ctx: int = 1048576):
         self.lib = ctypes.CDLL(dylib_path)
         self.lib.q4m_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
         self.lib.q4m_create.restype = ctypes.c_void_p
@@ -618,7 +618,7 @@ def main():
     ap.add_argument("--model-name", default="Qwen4-35B-A3B")
     ap.add_argument("--dylib", default=os.path.join(base_dir, "build", "libqwen4_metal.dylib"))
     ap.add_argument("--metallib", default=os.path.join(base_dir, "build", "qwen4.metallib"))
-    ap.add_argument("--max-ctx", type=int, default=24576)
+    ap.add_argument("--max-ctx", type=int, default=1048576)
     ap.add_argument("--mtp-depth", type=int, default=3)
     ap.add_argument("--v-draft", type=int, default=98304)
     ap.add_argument("--host", default="0.0.0.0")

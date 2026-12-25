@@ -20,9 +20,10 @@
 namespace qwen4 {
 
 struct SequenceState {
-    uint32_t max_ctx = 32768;
+    uint32_t max_ctx = 1048576;
     uint32_t pos = 0;         // number of tokens committed to target cache
     uint32_t mtp_pos = 0;     // number of tokens committed to MTP KV cache
+    int32_t  rope_pos_offset = 0; // 0 for text-only; mm.mrope_delta for multimodal decode!
     int32_t ple_hist[2] = {(int32_t)Qwen4Config::EOS_ID, (int32_t)Qwen4Config::EOS_ID};
 
     // 10 Full-attention layers + 1 MTP layer KV caches (BF16 [max_ctx, 2, 256])
@@ -98,6 +99,7 @@ struct SequenceState {
     void reset() {
         pos = 0;
         mtp_pos = 0;
+        rope_pos_offset = 0;
         ple_hist[0] = (int32_t)Qwen4Config::EOS_ID;
         ple_hist[1] = (int32_t)Qwen4Config::EOS_ID;
         for (int i = 0; i < 30; ++i) {
@@ -136,7 +138,8 @@ public:
     static constexpr uint32_t NUM_SPLITS = 16;
     static constexpr uint32_t MAX_SLOTS = 64;
     static constexpr uint32_t KV_UNIT_TOKS = 4096;
-    static constexpr uint32_t KV_POOL_UNITS = 64; // Elastic Contiguous KV Pool: c64@4K / c32@8K / c16@16K / c8@32K!
+    static constexpr uint32_t KV_POOL_UNITS = 256; // Elastic Contiguous KV Pool: 1,048,576 toks (22 GiB lazy virtual -> c1@1M / c2@512K / c4@256K / c8@128K / c64@16K!)
+    static constexpr uint32_t PREFIX_SNAP_MAX_TOKS = 131072; // Cap prefix snapshots at 128K (2.5 GiB lazy/slot) to bound p_arena_!
     static constexpr size_t   MAX_PREFIX_SNAPS = 6;
 
     MMContext* ctx_ = nullptr;
@@ -152,7 +155,7 @@ public:
     bool kv_unit_used_[KV_POOL_UNITS] = {};
     int kv_slot_base_[MAX_SLOTS];
     int kv_slot_span_[MAX_SLOTS];
-    uint32_t global_max_ctx_ = 32768;
+    uint32_t global_max_ctx_ = 1048576;
     SequenceState slots_[MAX_SLOTS];
     SequenceState& seq_ = slots_[0];
     std::vector<PrefixSnapshot> prefix_cache_;
@@ -165,6 +168,7 @@ public:
     // Pipelines
     MMPipeline* p_first_touch = nullptr;
     MMPipeline* p_embed_hc = nullptr;
+    MMPipeline* p_scatter_mm_hc = nullptr;
     MMPipeline* p_hc_write_norm = nullptr;
     MMPipeline* p_hc_apply_write = nullptr;
     MMPipeline* p_hc_down_dec = nullptr;
@@ -224,6 +228,7 @@ public:
     MMPipeline* p_gdn_state_nax = nullptr;
     MMPipeline* p_gdn_ng = nullptr;
     MMPipeline* p_fa_prep = nullptr;
+    MMPipeline* p_fa_prep_mrope3d = nullptr;
     MMPipeline* p_fa_dec_split = nullptr;
     MMPipeline* p_fa_dec_red = nullptr;
     MMPipeline* p_fa_pf = nullptr;
@@ -360,11 +365,16 @@ public:
     Slice sc_mtp_pe;        // [MAX_DECODE_R, 2048] BF16
     Slice sc_mtp_ph;        // [MAX_DECODE_R * 4, 2048] BF16
 
+    // Lazy multimodal prefill scratch (in kv_arena_ -> +0.00 MiB cold RSS for text-only!)
+    Slice sc_mm_pos;        // [MAX_CHUNK] I32
+    Slice sc_mm_embeds;     // [MAX_CHUNK, 2048] BF16 (24 MiB lazy)
+    Slice sc_mm_pos3d;      // [3, MAX_CHUNK] I32 (72 KiB lazy)
+
     // Layer index maps: fa_slot[l] in 0..9, gdn_slot[l] in 0..29
     int fa_slot_[40];
     int gdn_slot_[40];
 
-    bool init(const std::string& model_dir, const std::string& metallib_path, uint32_t max_ctx = 32768) {
+    bool init(const std::string& model_dir, const std::string& metallib_path, uint32_t max_ctx = 1048576) {
         mm_set_qos_interactive();
         ctx_ = mm_init(metallib_path.c_str());
         if (!ctx_) {
@@ -387,6 +397,7 @@ public:
         psos.reserve(160);
         auto reg = [&](const char* name, MMPipeline*& dst) { psos.push_back({name, &dst}); };
         reg("embed_tile_hc", p_embed_hc);
+        reg("scatter_mm_embeds_hc", p_scatter_mm_hc);
         reg("hc_write_and_norm", p_hc_write_norm);
         reg("hc_apply_write", p_hc_apply_write);
         reg("hc_down_inject_decode", p_hc_down_dec);
@@ -430,6 +441,7 @@ public:
         reg("gdn_chunk_state_nax", p_gdn_state_nax);
         reg("gdn_norm_gate", p_gdn_ng);
         reg("fa_qk_norm_rope_kv_write", p_fa_prep);
+        reg("fa_qk_norm_mrope3d_kv_write", p_fa_prep_mrope3d);
         reg("flash_decode_d256_splitk", p_fa_dec_split);
         reg("flash_decode_d256_reduce_gate", p_fa_dec_red);
         reg("flash_prefill_d256_nax", p_fa_pf);
@@ -511,8 +523,9 @@ public:
         w_arena_ = std::make_unique<MetalArena>(ctx_, 16ull << 30, 105100ull << 20, false, false);
         bool w_ok = W_.load(model_dir, *w_arena_, p_first_touch);
 
-        // Move 37 R6: Elastic Contiguous KV Pool (32 x 8K = 256K lazy virtual = 5.5 GiB -> c32@8K / c16@16K / c8@32K!)
-        global_max_ctx_ = max_ctx;
+        // Elastic Contiguous KV Pool: 256 x 4K = 1,048,576 tokens lazy virtual = 22.0 GiB (+0.00 GiB cold RSS!)
+        uint32_t max_pool_toks = KV_POOL_UNITS * KV_UNIT_TOKS;
+        global_max_ctx_ = std::min(std::max(max_ctx, KV_UNIT_TOKS), max_pool_toks);
         kv_arena_ = std::make_unique<MetalArena>(ctx_, 1024ull << 20, 0, false, false);
         s_arena_  = std::make_unique<MetalArena>(ctx_, 1024ull << 20, 0, false, false);
         p_arena_  = std::make_unique<MetalArena>(ctx_, 1024ull << 20, 0, false, false);
@@ -525,15 +538,16 @@ public:
             kv_pool_mtp_k_ = kv_arena_->alloc(pool_bytes);
             kv_pool_mtp_v_ = kv_arena_->alloc(pool_bytes);
         }
+        uint32_t slot0_span = std::min<uint32_t>(KV_POOL_UNITS, (global_max_ctx_ + KV_UNIT_TOKS - 1u) / KV_UNIT_TOKS);
         for (uint32_t u = 0; u < KV_POOL_UNITS; ++u) kv_unit_used_[u] = false;
         for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
             kv_slot_base_[s] = -1;
             kv_slot_span_[s] = 0;
             last_prefill_chunk_[s] = 1u;
             slots_[s].allocate_state_only((s < 4u) ? *s_arena_ : *kv_arena_, true, s >= 4u);
-            // Safe default binding for direct CLI callers (slot 0 -> 32K, others -> 8K; dynamically re-bound on HTTP acquire!)
+            // Safe default binding for direct CLI callers (slot 0 -> full global_max_ctx_, others -> 4K; dynamically re-bound on HTTP acquire!)
             slots_[s].bind_kv_pool(kv_pool_fa_k_, kv_pool_fa_v_, kv_pool_mtp_k_, kv_pool_mtp_v_,
-                                   (s == 0u) ? 0u : s, (s == 0u) ? 8u : 1u, KV_UNIT_TOKS);
+                                   (s == 0u) ? 0u : s, (s == 0u) ? slot0_span : 1u, KV_UNIT_TOKS);
         }
         alloc_scratch();
         s_arena_->commit_and_first_touch(p_first_touch);
@@ -590,15 +604,34 @@ public:
         kv_slot_span_[slot] = 0;
     }
 
+    int needed_kv_span(uint32_t need_toks) const {
+        uint32_t eff = std::min(global_max_ctx_, std::max(need_toks, KV_UNIT_TOKS));
+        int max_span = std::min<int>((int)KV_POOL_UNITS, (int)((global_max_ctx_ + KV_UNIT_TOKS - 1u) / KV_UNIT_TOKS));
+        int span = (int)((eff + KV_UNIT_TOKS - 1u) / KV_UNIT_TOKS);
+        if (span < 1) span = 1;
+        if (span > max_span) span = max_span;
+        return span;
+    }
+
+    bool can_acquire_slot_kv(uint32_t need_toks) const {
+        int span = needed_kv_span(need_toks);
+        int run = 0;
+        for (int u = 0; u < (int)KV_POOL_UNITS; ++u) {
+            if (!kv_unit_used_[u]) {
+                if (++run >= span) return true;
+            } else {
+                run = 0;
+            }
+        }
+        return false;
+    }
+
     bool acquire_slot_kv(int slot, uint32_t need_toks) {
         if (slot < 0 || slot >= (int)MAX_SLOTS) return false;
         release_slot_kv(slot);
-        uint32_t eff = std::min(global_max_ctx_, std::max(need_toks, KV_UNIT_TOKS));
-        int span = (int)((eff + KV_UNIT_TOKS - 1u) / KV_UNIT_TOKS);
-        if (span < 1) span = 1;
-        if (span > 8) span = 8;
+        int span = needed_kv_span(need_toks);
         int found = -1;
-        // Fast-path for span==1: prefer unit == slot so c32 has zero fragmentation!
+        // Fast-path for span==1: prefer unit == slot so c64 has zero fragmentation!
         if (span == 1 && slot < (int)KV_POOL_UNITS && !kv_unit_used_[slot]) {
             found = slot;
         } else {
@@ -729,6 +762,10 @@ public:
         sc_mtp_nh      = a.alloc(MAX_CHUNK * 4ull * 2048ull * 2);
         sc_mtp_pe      = a.alloc(MAX_CHUNK * 2048ull * 2);
         sc_mtp_ph      = a.alloc(MAX_CHUNK * 4ull * 2048ull * 2);
+        // Lazy multimodal prefill buffers (allocated in untouched kv_arena_ -> +0.00 MiB cold RSS!)
+        sc_mm_pos      = kv_arena_->alloc(MAX_CHUNK * sizeof(int32_t));
+        sc_mm_embeds   = kv_arena_->alloc(MAX_CHUNK * 2048ull * 2ull);
+        sc_mm_pos3d    = kv_arena_->alloc(3ull * MAX_CHUNK * sizeof(int32_t));
     }
 
     // ---- Low-level dispatch helpers (ALL inside one active compute encoder!) ----
@@ -1137,17 +1174,19 @@ public:
     }
 
     void enc_full_attn(const FullAttnWeights& fa, const Slice& kc, const Slice& vc,
-                       uint32_t past_len, uint32_t R, uint32_t L_a = 0, int32_t fork_pos = 0) {
+                       uint32_t past_len, uint32_t R, uint32_t L_a = 0, int32_t fork_pos = 0,
+                       uint32_t slot_max_ctx = 0, int32_t rope_pos_offset = 0, uint64_t pos3d_addr = 0) {
         if (L_a == 0) L_a = R;
+        if (slot_max_ctx == 0) slot_max_ctx = seq_.max_ctx;
         // 1. Stacked qkv_proj [9216, 2048]
         enc_linear(sc_mixed.gpu_addr, fa.qkv_proj.gpu_addr, sc_fa_qkv.gpu_addr, R, 9216, 2048);
-        // 2. Q/K RMSNorm + Partial NeoX RoPE + KV write
+        // 2. Q/K RMSNorm + Partial NeoX RoPE (or 3D Interleaved M-RoPE for multimodal prefill) + KV write
         {
-            struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{
-                R, past_len, seq_.max_ctx, L_a, fork_pos, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS
+            struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{
+                R, past_len, slot_max_ctx, L_a, fork_pos, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS, rope_pos_offset
             };
             uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
-            mm_enc_set_pipeline(ctx_, p_fa_prep);
+            mm_enc_set_pipeline(ctx_, pos3d_addr ? p_fa_prep_mrope3d : p_fa_prep);
             mm_argtable_set_addr(at_, 0, sc_fa_qkv.gpu_addr);
             mm_argtable_set_addr(at_, 1, fa.q_norm.gpu_addr);
             mm_argtable_set_addr(at_, 2, fa.k_norm.gpu_addr);
@@ -1156,6 +1195,7 @@ public:
             mm_argtable_set_addr(at_, 5, kc.gpu_addr);
             mm_argtable_set_addr(at_, 6, vc.gpu_addr);
             mm_argtable_set_addr(at_, 7, pa);
+            if (pos3d_addr) mm_argtable_set_addr(at_, 8, pos3d_addr);
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, 18, R, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
@@ -1565,7 +1605,9 @@ public:
     double forward_chunk_slot(int slot_idx, const int32_t* tokens, uint32_t R, uint32_t run_lm_head_rows,
                               bool save_mtp_h, int32_t* out_argmax, bool save_verify = false,
                               uint32_t L_a = 0, int32_t fork_pos = 0, float sample_temp = 0.0f,
-                              PrefixSnapshot* chk_snap = nullptr, uint32_t chk_r = 0) {
+                              PrefixSnapshot* chk_snap = nullptr, uint32_t chk_r = 0,
+                              const int32_t* mm_local_pos = nullptr, const uint16_t* mm_chunk_embeds = nullptr,
+                              uint32_t n_mm_chunk = 0, const int32_t* chunk_pos3d = nullptr) {
         SequenceState& sq = slots_[slot_idx];
         if (L_a == 0) L_a = R;
         std::memcpy(sc_tok_ids.cpu_ptr, tokens, R * sizeof(int32_t));
@@ -1573,6 +1615,16 @@ public:
         ph[0] = sq.ple_hist[0];
         ph[1] = sq.ple_hist[1];
         std::memcpy(ph + 2, tokens, R * sizeof(int32_t));
+
+        uint64_t pos3d_addr = 0;
+        if (n_mm_chunk > 0 && mm_local_pos && mm_chunk_embeds) {
+            std::memcpy(sc_mm_pos.cpu_ptr, mm_local_pos, (size_t)n_mm_chunk * sizeof(int32_t));
+            std::memcpy(sc_mm_embeds.cpu_ptr, mm_chunk_embeds, (size_t)n_mm_chunk * 2048ull * sizeof(uint16_t));
+        }
+        if (chunk_pos3d) {
+            std::memcpy(sc_mm_pos3d.cpu_ptr, chunk_pos3d, 3ull * (size_t)R * sizeof(int32_t));
+            pos3d_addr = sc_mm_pos3d.gpu_addr;
+        }
 
         uint32_t past_len = sq.pos;
         if (save_verify) {
@@ -1586,7 +1638,7 @@ public:
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
 
-        // 1. Embed + tile 4x
+        // 1. Embed + tile 4x (+ optional multimodal soft-embedding scatter into all 4 HC streams!)
         {
             struct { uint32_t R, H, HC; } p{R, 2048, 4};
             uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
@@ -1597,6 +1649,18 @@ public:
             mm_argtable_set_addr(at_, 3, pa);
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, R, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        if (n_mm_chunk > 0 && mm_local_pos && mm_chunk_embeds) {
+            struct { uint32_t R, H, HC; } p{n_mm_chunk, 2048, 4};
+            uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
+            mm_enc_set_pipeline(ctx_, p_scatter_mm_hc);
+            mm_argtable_set_addr(at_, 0, sc_mm_pos.gpu_addr);
+            mm_argtable_set_addr(at_, 1, sc_mm_embeds.gpu_addr);
+            mm_argtable_set_addr(at_, 2, sc_h_res.gpu_addr);
+            mm_argtable_set_addr(at_, 3, pa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, n_mm_chunk, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
         }
 
@@ -1611,7 +1675,8 @@ public:
             enc_hc(lw.attn_hc, R, pending_write);
             if (lw.is_full) {
                 int fs = fa_slot_[l];
-                enc_full_attn(lw.fa, sq.fa_k[fs], sq.fa_v[fs], past_len, R, L_a, fork_pos);
+                enc_full_attn(lw.fa, sq.fa_k[fs], sq.fa_v[fs], past_len, R, L_a, fork_pos,
+                              sq.max_ctx, sq.rope_pos_offset, pos3d_addr);
             } else {
                 enc_gdn(sq, lw.gdn, gdn_slot_[l], R, save_verify, L_a, fork_pos, chk_snap, chk_r);
             }
@@ -1845,8 +1910,8 @@ public:
             // Move 37: KV-ONLY MTP Prefill Priming! (100% bit-exact mtp_k/mtp_v, skips FA + o_proj + mlp_hc + 256E MoE + final_hc!)
             const FullAttnWeights& fa = W_.mtp.layer0.fa;
             enc_linear(sc_mixed.gpu_addr, fa.qkv_proj.gpu_addr, sc_fa_qkv.gpu_addr, R, 9216, 2048);
-            struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{
-                R, mtp_pos, slots_[slot_idx].max_ctx, R, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS
+            struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{
+                R, mtp_pos, slots_[slot_idx].max_ctx, R, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS, 0
             };
             uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
             mm_enc_set_pipeline(ctx_, p_fa_prep);
@@ -1863,7 +1928,8 @@ public:
             mm_enc_barrier(ctx_);
             return;
         }
-        enc_full_attn(W_.mtp.layer0.fa, slots_[slot_idx].mtp_k, slots_[slot_idx].mtp_v, mtp_pos, R, fa_La, fa_fork);
+        enc_full_attn(W_.mtp.layer0.fa, slots_[slot_idx].mtp_k, slots_[slot_idx].mtp_v, mtp_pos, R, fa_La, fa_fork,
+                      slots_[slot_idx].max_ctx, 0, 0);
         enc_hc(W_.mtp.layer0.mlp_hc, R, true);
         enc_moe(W_.mtp.layer0.moe, R);
         enc_hc(W_.mtp.final_hc, R, true);
@@ -3064,9 +3130,9 @@ public:
 
     void save_exact_prefix_snapshot(int slot_idx, const int32_t* toks, uint32_t len,
                                     int32_t first_tok, const void* h_last_ptr) {
-        if (len < 256) return;
+        if (len < 256 || len > PREFIX_SNAP_MAX_TOKS) return;
         const SequenceState& sq = slots_[slot_idx];
-        if (sq.pos != len) return;
+        if (sq.pos != len || sq.rope_pos_offset != 0) return;
         PrefixSnapshot* target = nullptr;
         for (auto& s : prefix_cache_) {
             if (s.tokens.size() == len && std::memcmp(s.tokens.data(), toks, len * sizeof(int32_t)) == 0) {
@@ -3084,7 +3150,7 @@ public:
                 target = &prefix_cache_.back();
             }
         }
-        alloc_prefix_slot_gpu(*target, global_max_ctx_);
+        alloc_prefix_slot_gpu(*target, std::min(global_max_ctx_, PREFIX_SNAP_MAX_TOKS));
         PrefixSnapshot& snap = *target;
         snap.tokens.assign(toks, toks + len);
         snap.pos = sq.pos;
@@ -3138,7 +3204,7 @@ public:
     }
 
     void save_prefix_snapshot(int slot_idx, const int32_t* toks, uint32_t len, bool has_mtp, const void* h_last_ptr) {
-        if (len < 64) return;
+        if (len < 64 || len > PREFIX_SNAP_MAX_TOKS) return;
         // Skip duplicate exact token prefix (or upgrade if now has_mtp)
         PrefixSnapshot* target = nullptr;
         for (auto& s : prefix_cache_) {
@@ -3149,6 +3215,7 @@ public:
             }
         }
         const SequenceState& sq = slots_[slot_idx];
+        if (sq.rope_pos_offset != 0) return;
         if (!target) {
             if (prefix_cache_.size() >= MAX_PREFIX_SNAPS) {
                 target = &(*std::min_element(prefix_cache_.begin(), prefix_cache_.end(),
@@ -3158,7 +3225,7 @@ public:
                 target = &prefix_cache_.back();
             }
         }
-        alloc_prefix_slot_gpu(*target, global_max_ctx_);
+        alloc_prefix_slot_gpu(*target, std::min(global_max_ctx_, PREFIX_SNAP_MAX_TOKS));
         PrefixSnapshot& snap = *target;
         snap.tokens.assign(toks, toks + len);
         snap.pos = sq.pos;
@@ -3199,6 +3266,7 @@ public:
         SequenceState& sq = slots_[slot_idx];
         sq.pos = snap.pos;
         sq.mtp_pos = (restore_mtp && snap.has_mtp) ? snap.mtp_pos : 0;
+        sq.rope_pos_offset = 0;
         sq.ple_hist[0] = snap.ple_hist[0];
         sq.ple_hist[1] = snap.ple_hist[1];
         size_t kv_bytes = (size_t)snap.pos * 2ull * 256ull * 2ull;
@@ -3226,7 +3294,7 @@ public:
     }
 
     PrefixSnapshot* prepare_prefix_snapshot_inflight(int slot_idx, const int32_t* toks, uint32_t len) {
-        if (len < 64) return nullptr;
+        if (len < 64 || len > PREFIX_SNAP_MAX_TOKS) return nullptr;
         for (auto& s : prefix_cache_) {
             if (s.tokens.size() == len && std::memcmp(s.tokens.data(), toks, len * sizeof(int32_t)) == 0) {
                 s.lru_tick = ++prefix_lru_;
@@ -3241,25 +3309,39 @@ public:
             prefix_cache_.emplace_back();
             target = &prefix_cache_.back();
         }
-        alloc_prefix_slot_gpu(*target, global_max_ctx_);
+        alloc_prefix_slot_gpu(*target, std::min(global_max_ctx_, PREFIX_SNAP_MAX_TOKS));
         target->tokens.assign(toks, toks + len);
         target->pos = len;
         target->mtp_pos = 0u;
         target->has_mtp = false;
+        target->has_exact = false;
         target->ple_hist[0] = (len >= 2) ? toks[len - 2] : (int32_t)Qwen4Config::EOS_ID;
         target->ple_hist[1] = (len >= 1) ? toks[len - 1] : (int32_t)Qwen4Config::EOS_ID;
         target->lru_tick = ++prefix_lru_;
         return target;
     }
 
+    static inline uint32_t adaptive_chunk_cap(uint32_t past_len) {
+        // Keeps 4K/16K/32K/64K 100% identical to MAX_CHUNK=6144 while preventing Metal GPU watchdog
+        // timeouts on quadratic Full-Attention chunks past 64K / 256K up to 1,048,576!
+        if (past_len >= 262144u) return 1024u;
+        if (past_len >= 65536u)  return 2048u;
+        return MAX_CHUNK;
+    }
+
     // ---- Cached Prefill for any slot (optional MTP KV priming + Move 37 R4 Single-Pass In-Flight Prefix Checkpoint!) ----
     int32_t prefill_slot_cached(int slot_idx, const std::vector<int32_t>& prompt,
                                 bool prime_mtp, float temp, int top_k, float top_p, uint64_t& rng,
                                 uint32_t* cached_tokens_out = nullptr, double* prefill_ms_out = nullptr,
-                                uint32_t v_draft = 98304) {
+                                uint32_t v_draft = 98304, uint32_t max_new_tokens = 2048u, bool* ok_out = nullptr) {
         auto t0 = std::chrono::steady_clock::now();
         size_t n = prompt.size();
-        acquire_slot_kv(slot_idx, (uint32_t)(n + 2048u));
+        uint64_t need = std::min<uint64_t>(global_max_ctx_, (uint64_t)n + (uint64_t)max_new_tokens + 128ull);
+        if (!acquire_slot_kv(slot_idx, (uint32_t)need)) {
+            if (ok_out) *ok_out = false;
+            return 0;
+        }
+        if (ok_out) *ok_out = true;
         SequenceState& sq = slots_[slot_idx];
         uint32_t start_off = 0;
 
@@ -3299,7 +3381,7 @@ public:
         // Move 37 R6: Exact Turn/Paragraph Boundary Inline Prefix Checkpoint (ZERO split, arbitrary chk_r in WY c32!)
         // Scans backward [n-16 .. n-96] for <|im_end|> (248046) or \n\n (271) -> leaves ~21-24 uncached toks vs 53!
         size_t chk_pos = 0;
-        if (n >= 256 && start_off == 0) {
+        if (n >= 256 && n <= PREFIX_SNAP_MAX_TOKS && start_off == 0) {
             size_t lo = (n > 96) ? (n - 96) : 64;
             size_t hi = n - 16;
             for (size_t i = hi; i >= lo; --i) {
@@ -3314,11 +3396,12 @@ public:
         size_t off = start_off;
         while (off < n) {
             size_t rem_all = n - off;
-            size_t step_sz = (size_t)MAX_CHUNK;
-            if (rem_all > (size_t)MAX_CHUNK) {
-                size_t n_chunks = (rem_all + (size_t)MAX_CHUNK - 1u) / (size_t)MAX_CHUNK;
+            size_t chunk_cap = (size_t)adaptive_chunk_cap(sq.pos);
+            size_t step_sz = chunk_cap;
+            if (rem_all > chunk_cap) {
+                size_t n_chunks = (rem_all + chunk_cap - 1u) / chunk_cap;
                 step_sz = ((rem_all + n_chunks - 1u) / n_chunks + 63u) & ~63ull;
-                if (step_sz > (size_t)MAX_CHUNK) step_sz = (size_t)MAX_CHUNK;
+                if (step_sz > chunk_cap) step_sz = chunk_cap;
             }
             size_t next_stop = std::min(n, off + step_sz);
             bool hit_chk = (chk_pos > off && chk_pos < n && chk_pos <= next_stop);
@@ -3408,6 +3491,101 @@ public:
         return first_tok;
     }
 
+    // ---- Multimodal Vision Prefill (Qwen4 M-RoPE 3D + soft embedding scatter + PLE on input_ids!) ----
+    // Always bypasses text-only prefix cache; sets sq.rope_pos_offset = mrope_delta for untouched decode!
+    int32_t prefill_slot_mm(int slot_idx,
+                            const int32_t* input_ids, uint32_t seq_len,
+                            const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+                            const int32_t* position_ids_3d, bool has_pos3d, int32_t mrope_delta,
+                            float temp, int top_k, float top_p, uint64_t& rng,
+                            double* prefill_ms_out = nullptr, uint32_t max_new_tokens = 2048u, bool* ok_out = nullptr) {
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t need = std::min<uint64_t>(global_max_ctx_, (uint64_t)seq_len + (uint64_t)max_new_tokens + 128ull);
+        if (!acquire_slot_kv(slot_idx, (uint32_t)need)) {
+            if (ok_out) *ok_out = false;
+            return 0;
+        }
+        if (ok_out) *ok_out = true;
+        SequenceState& sq = slots_[slot_idx];
+        sq.reset();
+
+        std::vector<int32_t> chunk_mm_pos;
+        std::vector<uint16_t> chunk_mm_emb;
+        std::vector<int32_t> chunk_pos3d;
+        chunk_mm_pos.reserve(MAX_CHUNK);
+        chunk_pos3d.reserve(3u * MAX_CHUNK);
+
+        int32_t first_tok = 0;
+        uint32_t mm_cursor = 0;
+        uint32_t off = 0;
+        while (off < seq_len) {
+            uint32_t rem_all = seq_len - off;
+            uint32_t chunk_cap = adaptive_chunk_cap(sq.pos);
+            uint32_t step_sz = chunk_cap;
+            if (rem_all > chunk_cap) {
+                uint32_t n_chunks = (rem_all + chunk_cap - 1u) / chunk_cap;
+                step_sz = ((rem_all + n_chunks - 1u) / n_chunks + 63u) & ~63u;
+                if (step_sz > chunk_cap) step_sz = chunk_cap;
+            }
+            uint32_t chunk = std::min(rem_all, step_sz);
+            bool is_last = (off + chunk == seq_len);
+            last_prefill_chunk_[slot_idx] = chunk;
+
+            // Collect multimodal tokens falling inside [off, off + chunk)
+            chunk_mm_pos.clear();
+            chunk_mm_emb.clear();
+            if (num_mm_tokens > 0 && mm_positions && mm_embeds_bf16) {
+                while (mm_cursor < num_mm_tokens && mm_positions[mm_cursor] < (int32_t)off) {
+                    mm_cursor++;
+                }
+                uint32_t c_start = mm_cursor;
+                while (mm_cursor < num_mm_tokens && mm_positions[mm_cursor] < (int32_t)(off + chunk)) {
+                    chunk_mm_pos.push_back(mm_positions[mm_cursor] - (int32_t)off);
+                    mm_cursor++;
+                }
+                uint32_t n_mm_c = mm_cursor - c_start;
+                if (n_mm_c > 0) {
+                    chunk_mm_emb.resize((size_t)n_mm_c * 2048ull);
+                    std::memcpy(chunk_mm_emb.data(),
+                                mm_embeds_bf16 + (size_t)c_start * 2048ull,
+                                (size_t)n_mm_c * 2048ull * sizeof(uint16_t));
+                }
+            }
+
+            // Slice 3D M-RoPE positions [3, chunk] from [3, seq_len]
+            const int32_t* p3d_ptr = nullptr;
+            if (has_pos3d && position_ids_3d) {
+                chunk_pos3d.resize(3ull * (size_t)chunk);
+                for (uint32_t axis = 0; axis < 3u; ++axis) {
+                    std::memcpy(chunk_pos3d.data() + (size_t)axis * chunk,
+                                position_ids_3d + (size_t)axis * seq_len + off,
+                                (size_t)chunk * sizeof(int32_t));
+                }
+                p3d_ptr = chunk_pos3d.data();
+            }
+
+            forward_chunk_slot(slot_idx, input_ids + off, chunk, is_last ? 1u : 0u, false,
+                               &first_tok, false, 0, 0, is_last ? temp : 0.0f, nullptr, 0u,
+                               chunk_mm_pos.empty() ? nullptr : chunk_mm_pos.data(),
+                               chunk_mm_emb.empty() ? nullptr : chunk_mm_emb.data(),
+                               (uint32_t)chunk_mm_pos.size(),
+                               p3d_ptr);
+            if (is_last && temp > 0.0f) {
+                auto dist = build_filtered_dist(0, temp, top_k, top_p);
+                first_tok = sample_dist(dist, rng);
+            }
+            off += chunk;
+        }
+        // Set decode RoPE offset = mrope_delta so every subsequent 1D decode step k uses
+        // pos = seq_len + mrope_delta + k with ZERO changes to the decode loop!
+        sq.rope_pos_offset = has_pos3d ? mrope_delta : 0;
+        sq.mtp_pos = 0;
+
+        auto t1 = std::chrono::steady_clock::now();
+        if (prefill_ms_out) *prefill_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return first_tok;
+    }
+
     // ---- Move 37 R4 True Batched Cold Prefill (B=2..8 short cold prompts in ONE 67 GB weight pass!) ----
     // Precondition: B >= 2, B <= MAX_SLOTS, every L_b in [17..512], sum(L_b) + 2*B <= MAX_CHUNK.
     // All 40 layers of HC, QKV/O, GDN in/out, PLE kv_proj, and MoE execute in ONE batched pass!
@@ -3415,7 +3593,8 @@ public:
     double prefill_batch_cold(
         const int* slot_ids, const int32_t* prompt_flat, const uint32_t* lens, uint32_t B,
         const float* temps, const int32_t* top_ks, const float* top_ps, uint64_t* rngs,
-        int32_t* first_toks_out, uint8_t* h_last_flat_out, uint32_t v_draft = 98304
+        int32_t* first_toks_out, uint8_t* h_last_flat_out, uint32_t v_draft = 98304,
+        const uint32_t* max_new_arr = nullptr
     ) {
         auto t0 = std::chrono::steady_clock::now();
         uint32_t off[MAX_SLOTS];
@@ -3423,7 +3602,9 @@ public:
         uint32_t R_tot = 0;
         float max_temp = 0.0f;
         for (uint32_t b = 0; b < B; ++b) {
-            acquire_slot_kv(slot_ids[b], lens[b] + 2048u);
+            uint32_t mnew = max_new_arr ? max_new_arr[b] : 2048u;
+            uint64_t need = std::min<uint64_t>(global_max_ctx_, (uint64_t)lens[b] + (uint64_t)mnew + 128ull);
+            acquire_slot_kv(slot_ids[b], (uint32_t)need);
             SequenceState& sq = slots_[slot_ids[b]];
             sq.reset();
             off[b] = R_tot;
@@ -3546,8 +3727,8 @@ public:
                 for (uint32_t b = 0; b < B; ++b) {
                     SequenceState& sq = slots_[slot_ids[b]];
                     uint32_t Lb = lens[b];
-                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{
-                        Lb, 0u, sq.max_ctx, Lb, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS
+                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{
+                        Lb, 0u, sq.max_ctx, Lb, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS, 0
                     };
                     uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
                     mm_argtable_set_addr(at_, 0, sc_fa_qkv.gpu_addr + (uint64_t)off[b] * 9216ull * 2);
@@ -3874,8 +4055,8 @@ public:
                 mm_enc_set_pipeline(ctx_, p_fa_prep);
                 for (uint32_t b = 0; b < B; ++b) {
                     const SequenceState& sq = slots_[slot_ids[b]];
-                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{
-                        1, sq.pos, sq.max_ctx, 1, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS
+                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{
+                        1, sq.pos, sq.max_ctx, 1, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS, sq.rope_pos_offset
                     };
                     uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
                     mm_argtable_set_addr(at_, 0, sc_fa_qkv.gpu_addr + (uint64_t)b * 9216ull * 2);
@@ -4403,7 +4584,9 @@ public:
                 // Move 37 R6: Single-Dispatch 3D Ragged Batch FA (3*B -> 3 dispatches/layer, 100% bit-exact!)
                 struct {
                     uint64_t k_cache[64], v_cache[64];
-                    uint32_t past_len[64], num_splits[64];
+                    uint32_t past_len[64];
+                    int32_t  rope_pos_offset[64];
+                    uint32_t num_splits[64];
                     uint32_t row_slot[192], row_local[192];
                     uint32_t R_tot, max_nsp;
                     float theta, eps, scale;
@@ -4420,6 +4603,7 @@ public:
                     fd.k_cache[b] = sq.fa_k[fs].gpu_addr;
                     fd.v_cache[b] = sq.fa_v[fs].gpu_addr;
                     fd.past_len[b] = sq.pos;
+                    fd.rope_pos_offset[b] = sq.rope_pos_offset;
                     fd.num_splits[b] = nsp;
                     for (uint32_t k = 0; k < Kb; ++k) {
                         fd.row_slot[row_off[b] + k] = b;
@@ -4654,7 +4838,9 @@ public:
             if (B >= 4u && R_tot <= 192u) {
                 struct {
                     uint64_t k_cache[64], v_cache[64];
-                    uint32_t past_len[64], num_splits[64];
+                    uint32_t past_len[64];
+                    int32_t  rope_pos_offset[64];
+                    uint32_t num_splits[64];
                     uint32_t row_slot[192], row_local[192];
                     uint32_t R_tot, max_nsp;
                     float theta, eps, scale;
@@ -4671,6 +4857,7 @@ public:
                     mfd.k_cache[b] = sq.mtp_k.gpu_addr;
                     mfd.v_cache[b] = sq.mtp_v.gpu_addr;
                     mfd.past_len[b] = pos_arr[b];
+                    mfd.rope_pos_offset[b] = 0;
                     mfd.num_splits[b] = nsp;
                     for (uint32_t k = 0; k < rb; ++k) {
                         mfd.row_slot[row_off[b] + k] = b;
@@ -4714,8 +4901,8 @@ public:
                 for (uint32_t b = 0; b < B; ++b) {
                     const SequenceState& sq = slots_[slot_ids[b]];
                     uint32_t rb = rb_arr[b], ro = row_off[b];
-                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{
-                        rb, pos_arr[b], sq.max_ctx, rb, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS
+                    struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{
+                        rb, pos_arr[b], sq.max_ctx, rb, 0, Qwen4Config::ROPE_THETA, Qwen4Config::RMS_EPS, 0
                     };
                     uint64_t pa = mm_push_constants(ctx_, &p, sizeof(p));
                     mm_argtable_set_addr(at_, 0, sc_fa_qkv.gpu_addr + (uint64_t)ro * 9216ull * 2);

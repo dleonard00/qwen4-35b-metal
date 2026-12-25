@@ -756,7 +756,7 @@ int main(int argc, char** argv) {
             mm_cmd_begin(eng.ctx_); mm_enc_begin(eng.ctx_);
             eng.enc_linear(eng.sc_mixed.gpu_addr, fa.qkv_proj.gpu_addr, eng.sc_fa_qkv.gpu_addr, R, 9216, 2048);
             {
-                struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; } p{R, past, eng.seq_.max_ctx, R, 0, qwen4::Qwen4Config::ROPE_THETA, qwen4::Qwen4Config::RMS_EPS};
+                struct { uint32_t R, past_len, max_ctx, L_a; int32_t fork_pos; float theta, eps; int32_t rope_pos_offset; } p{R, past, eng.seq_.max_ctx, R, 0, qwen4::Qwen4Config::ROPE_THETA, qwen4::Qwen4Config::RMS_EPS, 0};
                 uint64_t pa = mm_push_constants(eng.ctx_, &p, sizeof(p));
                 mm_enc_set_pipeline(eng.ctx_, eng.p_fa_prep);
                 mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_qkv.gpu_addr);

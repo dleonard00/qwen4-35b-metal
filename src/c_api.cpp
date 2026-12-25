@@ -23,6 +23,7 @@ static inline uint64_t hash_ng(const int32_t* p, int n) {
 
 struct SlotRuntime {
     bool active = false;
+    bool is_mm = false;
     int32_t cur_tok = 0;
     int32_t drafts[128] = {};
     int32_t num_drafts = 0;
@@ -170,6 +171,16 @@ int32_t q4m_max_slots() {
     return (int32_t)qwen4::Qwen4Engine::MAX_SLOTS;
 }
 
+uint32_t q4m_max_ctx(void* handle) {
+    if (!handle) return 0u;
+    return static_cast<Q4MHandle*>(handle)->eng.global_max_ctx_;
+}
+
+int32_t q4m_can_admit(void* handle, uint32_t need_toks) {
+    if (!handle) return 0;
+    return static_cast<Q4MHandle*>(handle)->eng.can_acquire_slot_kv(need_toks) ? 1 : 0;
+}
+
 void q4m_get_stats(void* handle, uint64_t* cycles, uint64_t* proposed, uint64_t* accepted, uint64_t* emitted) {
     if (!handle) return;
     auto* h = static_cast<Q4MHandle*>(handle);
@@ -179,9 +190,10 @@ void q4m_get_stats(void* handle, uint64_t* cycles, uint64_t* proposed, uint64_t*
     if (emitted)  *emitted  = h->stat_emitted;
 }
 
-int32_t q4m_slot_prefill(
+int32_t q4m_slot_prefill_ex(
     void* handle, int32_t slot,
     const int32_t* prompt_ids, uint32_t prompt_len,
+    uint32_t max_new_tokens,
     float temp, int32_t top_k, float top_p, uint64_t seed,
     uint32_t* cached_tokens_out, double* prefill_ms_out, int32_t* first_tok_out
 ) {
@@ -189,6 +201,7 @@ int32_t q4m_slot_prefill(
     auto* h = static_cast<Q4MHandle*>(handle);
     auto& r = h->rt[slot];
     r.active = true;
+    r.is_mm = false;
     r.temp = temp;
     r.top_k = top_k;
     r.top_p = top_p;
@@ -213,7 +226,13 @@ int32_t q4m_slot_prefill(
     bool prime_mtp = (prompt_len <= 1024u);
     uint32_t cached = 0;
     double pms = 0.0;
-    int32_t first_tok = h->eng.prefill_slot_cached(slot, prompt, prime_mtp, temp, top_k, top_p, r.rng, &cached, &pms, 98304);
+    bool kv_ok = false;
+    int32_t first_tok = h->eng.prefill_slot_cached(slot, prompt, prime_mtp, temp, top_k, top_p, r.rng,
+                                                   &cached, &pms, 98304, max_new_tokens, &kv_ok);
+    if (!kv_ok) {
+        r.active = false;
+        return -2;
+    }
 
     if (prime_mtp) {
         std::memcpy(r.h_last.data(), h->eng.sc_mtp_h_save.cpu_ptr, 8192ull * 2ull);
@@ -235,17 +254,92 @@ int32_t q4m_slot_prefill(
     return 0;
 }
 
+int32_t q4m_slot_prefill(
+    void* handle, int32_t slot,
+    const int32_t* prompt_ids, uint32_t prompt_len,
+    float temp, int32_t top_k, float top_p, uint64_t seed,
+    uint32_t* cached_tokens_out, double* prefill_ms_out, int32_t* first_tok_out
+) {
+    return q4m_slot_prefill_ex(handle, slot, prompt_ids, prompt_len, 2048u,
+                               temp, top_k, top_p, seed,
+                               cached_tokens_out, prefill_ms_out, first_tok_out);
+}
+
+int32_t q4m_slot_prefill_mm(
+    void* handle, int32_t slot,
+    const int32_t* prompt_ids, uint32_t prompt_len,
+    const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+    const int32_t* position_ids_3d, int32_t has_pos3d, int32_t mrope_delta,
+    uint32_t max_new_tokens,
+    float temp, int32_t top_k, float top_p, uint64_t seed,
+    double* prefill_ms_out, int32_t* first_tok_out
+) {
+    if (!handle || slot < 0 || slot >= (int32_t)qwen4::Qwen4Engine::MAX_SLOTS || prompt_len == 0) return -1;
+    auto* h = static_cast<Q4MHandle*>(handle);
+    auto& r = h->rt[slot];
+    r.active = true;
+    r.is_mm = true;
+    r.temp = temp;
+    r.top_k = top_k;
+    r.top_p = top_p;
+    r.rng = seed ? seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)prompt_len);
+    r.num_drafts = 0;
+    r.last_was_pld = false;
+    r.pld_cooldown = 0;
+    r.pld_streak = 0;
+    r.acc_ema = 1.6f;
+    r.p_acc = 0.68f;
+    r.last_acc = 1;
+    r.last_d = 3;
+    r.backlog_toks.clear();
+    r.backlog_h.clear();
+    r.hist.clear();
+    r.prompt_toks.clear();
+    r.pld_indexed = true; // Disable prompt-lookup over image placeholder runs
+    r.ng10_keys.clear();
+    r.ng8_keys.clear();
+    r.ng6_keys.clear();
+
+    double pms = 0.0;
+    bool kv_ok = false;
+    int32_t first_tok = h->eng.prefill_slot_mm(
+        slot, prompt_ids, prompt_len,
+        mm_positions, mm_embeds_bf16, num_mm_tokens,
+        position_ids_3d, has_pos3d != 0, mrope_delta,
+        temp, top_k, top_p, r.rng, &pms, max_new_tokens, &kv_ok
+    );
+    if (!kv_ok) {
+        r.active = false;
+        r.is_mm = false;
+        return -2;
+    }
+
+    uint32_t last_chunk = h->eng.last_prefill_chunk_[slot];
+    const uint8_t* h_ptr = static_cast<const uint8_t*>(h->eng.sc_h_res.cpu_ptr) + (size_t)(last_chunk - 1u) * 8192ull * 2ull;
+    std::memcpy(r.h_last.data(), h_ptr, 8192ull * 2ull);
+    h->eng.slots_[slot].mtp_pos = 0;
+    r.has_mtp_primed = true;
+
+    r.cur_tok = first_tok;
+    r.hist.push_back(first_tok);
+
+    if (prefill_ms_out) *prefill_ms_out = pms;
+    if (first_tok_out) *first_tok_out = first_tok;
+    return 0;
+}
+
 void q4m_save_exact_prefix(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)qwen4::Qwen4Engine::MAX_SLOTS) return;
     auto* h = static_cast<Q4MHandle*>(handle);
     auto& r = h->rt[slot];
-    if (!r.active || r.temp > 0.0f || r.prompt_toks.size() < 256) return;
+    if (!r.active || r.is_mm || r.temp > 0.0f || r.prompt_toks.size() < 256) return;
     h->eng.save_exact_prefix_snapshot(slot, r.prompt_toks.data(), (uint32_t)r.prompt_toks.size(),
                                       r.cur_tok, r.h_last.data());
 }
 
-int32_t q4m_batch_prefill_cold(
-    void* handle, const int32_t* slot_ids, const int32_t* prompt_flat, const uint32_t* lens, int32_t B,
+int32_t q4m_batch_prefill_cold_ex(
+    void* handle, const int32_t* slot_ids, const int32_t* prompt_flat, const uint32_t* lens,
+    const uint32_t* max_new_arr, int32_t B,
     const float* temps, const int32_t* top_ks, const float* top_ps, const uint64_t* seeds,
     int32_t* first_toks_out, double* prefill_ms_out
 ) {
@@ -261,6 +355,7 @@ int32_t q4m_batch_prefill_cold(
         sids[b] = s;
         auto& r = h->rt[s];
         r.active = true;
+        r.is_mm = false;
         r.temp = temps[b];
         r.top_k = top_ks[b];
         r.top_p = top_ps[b];
@@ -286,7 +381,7 @@ int32_t q4m_batch_prefill_cold(
     std::vector<uint8_t> h_flat((size_t)B * 8192ull * 2ull);
     double pms = h->eng.prefill_batch_cold(sids, prompt_flat, lens, (uint32_t)B,
                                            temps, top_ks, top_ps, rngs,
-                                           first_toks_out, h_flat.data(), 98304);
+                                           first_toks_out, h_flat.data(), 98304, max_new_arr);
     for (int b = 0; b < B; ++b) {
         auto& r = h->rt[sids[b]];
         r.rng = rngs[b];
@@ -299,19 +394,31 @@ int32_t q4m_batch_prefill_cold(
     return 0;
 }
 
+int32_t q4m_batch_prefill_cold(
+    void* handle, const int32_t* slot_ids, const int32_t* prompt_flat, const uint32_t* lens, int32_t B,
+    const float* temps, const int32_t* top_ks, const float* top_ps, const uint64_t* seeds,
+    int32_t* first_toks_out, double* prefill_ms_out
+) {
+    return q4m_batch_prefill_cold_ex(handle, slot_ids, prompt_flat, lens, nullptr, B,
+                                     temps, top_ks, top_ps, seeds, first_toks_out, prefill_ms_out);
+}
+
 void q4m_slot_release(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)qwen4::Qwen4Engine::MAX_SLOTS) return;
     auto* h = static_cast<Q4MHandle*>(handle);
     h->eng.release_slot_kv(slot);
     auto& r = h->rt[slot];
     r.active = false;
+    r.is_mm = false;
     r.ng10_keys.clear();
     r.ng10_vals.clear();
     r.num_drafts = 0;
     r.backlog_toks.clear();
     r.backlog_h.clear();
-    r.hist.clear();
-    r.prompt_toks.clear();
+    if (r.hist.capacity() > 65536) std::vector<int32_t>().swap(r.hist);
+    else r.hist.clear();
+    if (r.prompt_toks.capacity() > 65536) std::vector<int32_t>().swap(r.prompt_toks);
+    else r.prompt_toks.clear();
     r.ng8_keys.clear();
     r.ng8_vals.clear();
     r.ng6_keys.clear();
@@ -334,6 +441,9 @@ int32_t q4m_step_c1(
     auto& sq = eng.slots_[slot];
     *emitted_cnt_out = 0;
     if (rem_tokens <= 0) return 0;
+    uint32_t kv_room = (sq.pos < sq.max_ctx) ? (sq.max_ctx - sq.pos) : 0u;
+    if (kv_room == 0u) return 0;
+    rem_tokens = std::min<int32_t>(rem_tokens, (int32_t)kv_room);
 
     static const int cfg_max_k = []() {
         const char* e = std::getenv("QWEN4_C1_MAX_K");
@@ -507,6 +617,7 @@ int32_t q4m_step_c1(
     }
 
     int cur_d = std::min(r.num_drafts, rem_tokens);
+    if (kv_room > 0u) cur_d = std::min<int>(cur_d, (int)kv_room - 1);
     if (cur_d <= 0) {
         int32_t nxt = 0;
         eng.forward_chunk_slot(slot, &r.cur_tok, 1, 1, false, &nxt, false, 0, 0, r.temp);
@@ -874,7 +985,10 @@ int32_t q4m_step_batch(
         sids[b] = slot_ids[b];
         auto& r = h->rt[sids[b]];
         old_pos[b] = eng.slots_[sids[b]].pos;
+        uint32_t kv_room = (old_pos[b] < eng.slots_[sids[b]].max_ctx) ? (eng.slots_[sids[b]].max_ctx - old_pos[b]) : 0u;
         int db = std::max(0, std::min(3, r.num_drafts));
+        if (kv_room <= 1u) db = 0;
+        else if ((uint32_t)db > kv_room - 1u) db = (int)(kv_room - 1u);
         while (R_tot + (uint32_t)(db + 1) + (uint32_t)(B - 1 - b) > qwen4::Qwen4Engine::MAX_VERIFY_R && db > 0) {
             db--;
         }

@@ -59,6 +59,29 @@ kernel void embed_tile_hc(
     }
 }
 
+// 1B. Scatter multimodal BF16 soft embeddings into 4 identical HC streams of h_res [R, 8192]
+// Dispatch: grid = (N_mm, 1, 1), tg = (256, 1, 1)
+kernel void scatter_mm_embeds_hc(
+    device const int32_t* mm_local_pos [[buffer(0)]], // [N_mm] local row index in [0, chunk_R)
+    device const bfloat* mm_embeds     [[buffer(1)]], // [N_mm, H] BF16
+    device bfloat* h_res               [[buffer(2)]], // [chunk_R, HC * H] BF16
+    constant EmbedParams& p            [[buffer(3)]], // p.R = N_mm, p.H = 2048, p.HC = 4
+    uint idx                           [[threadgroup_position_in_grid]],
+    uint tid                           [[thread_index_in_threadgroup]]
+) {
+    if (idx >= p.R) return;
+    int32_t dst_r = mm_local_pos[idx];
+    if (dst_r < 0) return;
+    device const bfloat* src = mm_embeds + (uint64_t)idx * p.H;
+    device bfloat* dst = h_res + (uint64_t)(uint32_t)dst_r * (p.HC * p.H);
+    for (uint i = tid * 8u; i < p.H; i += 256u * 8u) {
+        ulong2 v = *(device const ulong2*)(src + i);
+        for (uint s = 0u; s < p.HC; ++s) {
+            *(device ulong2*)(dst + s * p.H + i) = v;
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 2. Hyper-Connection: optional deferred residual write + grouped 4x2048 RMSNorm
 //    h_res[r, s, i] += prev_branch[r, i] * prev_inj[r, s]
@@ -1341,6 +1364,7 @@ struct FaPrepParams {
     int32_t  fork_pos;
     float rope_theta;  // 10000000.0f
     float eps;         // 1e-6
+    int32_t  rope_pos_offset; // 0 for text-only; mm.mrope_delta for multimodal decode!
 };
 
 kernel void fa_qk_norm_rope_kv_write(
@@ -1362,8 +1386,9 @@ kernel void fa_qk_norm_rope_kv_write(
     if (r >= p.R || head_blk >= 18u) return;
 
     uint kv_pos = p.past_len + r;
-    uint rope_pos = (r < p.L_a) ? (p.past_len + r)
-                                : (uint)((int)p.past_len + p.fork_pos + 1 + (int)(r - p.L_a));
+    int32_t rope_pos = ((r < p.L_a) ? (int32_t)(p.past_len + r)
+                                    : ((int32_t)p.past_len + p.fork_pos + 1 + (int32_t)(r - p.L_a)))
+                       + p.rope_pos_offset;
     threadgroup float sbuf[8];
     threadgroup float nbuf[256];
 
@@ -1383,10 +1408,8 @@ kernel void fa_qk_norm_rope_kv_write(
         float out_v = qn;
         if (tid < 64u) {
             uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
-            float inv_freq = metal::precise::pow(p.rope_theta, -float(2u * freq_idx) / 64.0f);
-            float angle = float(rope_pos) * inv_freq;
-            float c = metal::precise::cos(angle);
-            float s = metal::precise::sin(angle);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, freq_idx, c, s);
             float x0 = nbuf[freq_idx];
             float x1 = nbuf[freq_idx + 32u];
             out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -1415,10 +1438,95 @@ kernel void fa_qk_norm_rope_kv_write(
         float out_v = kn;
         if (tid < 64u) {
             uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
-            float inv_freq = metal::precise::pow(p.rope_theta, -float(2u * freq_idx) / 64.0f);
-            float angle = float(rope_pos) * inv_freq;
-            float c = metal::precise::cos(angle);
-            float s = metal::precise::sin(angle);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, freq_idx, c, s);
+            float x0 = nbuf[freq_idx];
+            float x1 = nbuf[freq_idx + 32u];
+            out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        k_cache[((uint64_t)kv_pos * 2u + hkv) * 256u + tid] = (bfloat)out_v;
+    }
+}
+
+// 9B. Full-Attention Q/K RMSNorm + 3D Interleaved M-RoPE ([11, 11, 10]) + KV Cache Write
+//     Used ONLY during multimodal prefill; text-only prefill and ALL decode use fa_qk_norm_rope_kv_write!
+//     pos_3d has shape [3, R]: T=[0..R), H=[R..2*R), W=[2*R..3*R).
+//     Interleaved layout for mrope_section=[11,11,10] over 32 pairs: axis = freq_idx % 3 (0=T,1=H,2=W)!
+// Dispatch: grid = (18, R, 1), tg = (256, 1, 1)
+kernel void fa_qk_norm_mrope3d_kv_write(
+    device const bfloat* qkv_in       [[buffer(0)]], // [R, 9216]
+    device const bfloat* q_norm_w     [[buffer(1)]], // [256]
+    device const bfloat* k_norm_w     [[buffer(2)]], // [256]
+    device bfloat* q_out              [[buffer(3)]], // [R, 16, 256] or [2, R, 8, 256]
+    device bfloat* gate_out           [[buffer(4)]], // [R, 16, 256]
+    device bfloat* k_cache            [[buffer(5)]], // [max_ctx, 2, 256]
+    device bfloat* v_cache            [[buffer(6)]], // [max_ctx, 2, 256]
+    constant FaPrepParams& p          [[buffer(7)]],
+    device const int32_t* pos_3d      [[buffer(8)]], // [3, R]
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]]
+) {
+    uint head_blk = tgid.x; // 0..17
+    uint r = tgid.y;
+    if (r >= p.R || head_blk >= 18u) return;
+
+    uint kv_pos = p.past_len + r;
+    threadgroup float sbuf[8];
+    threadgroup float nbuf[256];
+
+    if (head_blk < 16u) {
+        uint hq = head_blk;
+        device const bfloat* qp = qkv_in + (uint64_t)r * 9216u + hq * 512u;
+        float qv = float(qp[tid]);
+        float gv = float(qp[256u + tid]);
+        gate_out[((uint64_t)r * 16u + hq) * 256u + tid] = (bfloat)gv;
+
+        float ss = block_sum<256>(qv * qv, sbuf, lane, sg);
+        float inv = metal::precise::rsqrt(ss / 256.0f + p.eps);
+        float qn = float((bfloat)(qv * inv * (1.0f + float(q_norm_w[tid]))));
+        nbuf[tid] = qn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float out_v = qn;
+        if (tid < 64u) {
+            uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
+            uint axis = freq_idx % 3u; // 0=T (11), 1=H (11), 2=W (10)
+            int32_t mpos = pos_3d[(uint64_t)axis * p.R + r];
+            float c, s;
+            qwen4_rope_sincos(mpos, freq_idx, c, s);
+            float x0 = nbuf[freq_idx];
+            float x1 = nbuf[freq_idx + 32u];
+            out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        if (p.R > 16u) {
+            uint hkv_q = hq >> 3;
+            uint hq_in = hq & 7u;
+            q_out[(((uint64_t)hkv_q * p.R + r) * 8u + hq_in) * 256u + tid] = (bfloat)out_v;
+        } else {
+            q_out[((uint64_t)r * 16u + hq) * 256u + tid] = (bfloat)out_v;
+        }
+    } else {
+        uint hkv = head_blk - 16u;
+        device const bfloat* kp = qkv_in + (uint64_t)r * 9216u + 8192u + hkv * 256u;
+        device const bfloat* vp = qkv_in + (uint64_t)r * 9216u + 8704u + hkv * 256u;
+        v_cache[((uint64_t)kv_pos * 2u + hkv) * 256u + tid] = vp[tid];
+
+        float kv = float(kp[tid]);
+        float ss = block_sum<256>(kv * kv, sbuf, lane, sg);
+        float inv = metal::precise::rsqrt(ss / 256.0f + p.eps);
+        float kn = float((bfloat)(kv * inv * (1.0f + float(k_norm_w[tid]))));
+        nbuf[tid] = kn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float out_v = kn;
+        if (tid < 64u) {
+            uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
+            uint axis = freq_idx % 3u;
+            int32_t mpos = pos_3d[(uint64_t)axis * p.R + r];
+            float c, s;
+            qwen4_rope_sincos(mpos, freq_idx, c, s);
             float x0 = nbuf[freq_idx];
             float x1 = nbuf[freq_idx + 32u];
             out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -3088,6 +3196,7 @@ struct FaBatchDesc {
     device bfloat* k_cache[64];
     device bfloat* v_cache[64];
     uint32_t past_len[64];
+    int32_t  rope_pos_offset[64];
     uint32_t num_splits[64];
     uint32_t row_slot[192];
     uint32_t row_local[192];
@@ -3119,6 +3228,7 @@ kernel void fa_prep_batch_ragged(
     uint b = d.row_slot[r];
     uint lr = d.row_local[r];
     uint kv_pos = d.past_len[b] + lr;
+    int32_t rope_pos = (int32_t)kv_pos + d.rope_pos_offset[b];
 
     threadgroup float sbuf[8];
     threadgroup float nbuf[256];
@@ -3139,10 +3249,8 @@ kernel void fa_prep_batch_ragged(
         float out_v = qn;
         if (tid < 64u) {
             uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
-            float inv_freq = metal::precise::pow(d.theta, -float(2u * freq_idx) / 64.0f);
-            float angle = float(kv_pos) * inv_freq;
-            float c = metal::precise::cos(angle);
-            float s = metal::precise::sin(angle);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, freq_idx, c, s);
             float x0 = nbuf[freq_idx];
             float x1 = nbuf[freq_idx + 32u];
             out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -3164,10 +3272,8 @@ kernel void fa_prep_batch_ragged(
         float out_v = kn;
         if (tid < 64u) {
             uint freq_idx = (tid < 32u) ? tid : (tid - 32u);
-            float inv_freq = metal::precise::pow(d.theta, -float(2u * freq_idx) / 64.0f);
-            float angle = float(kv_pos) * inv_freq;
-            float c = metal::precise::cos(angle);
-            float s = metal::precise::sin(angle);
+            float c, s;
+            qwen4_rope_sincos(rope_pos, freq_idx, c, s);
             float x0 = nbuf[freq_idx];
             float x1 = nbuf[freq_idx + 32u];
             out_v = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);

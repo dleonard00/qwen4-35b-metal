@@ -1,0 +1,23 @@
+[project]
+name = "metal-mm-sidecar"
+version = "0.1.0"
+description = "Persistent MLX multimodal (vision/audio/video) encoder sidecar for bare-metal C++20 Metal 4.1 LLM engines"
+license = "LicenseRef-MITNC-1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "mlx>=0.32.5",
+    "mlx-vlm==0.8.5",
+    "mlx-audio==0.6.12",
+    "transformers>=5.27.1",
+    "safetensors>=0.8.0",
+    "pillow>=13.0.0",
+    "numpy>=2.3.0",
+    "scipy>=1.18.0",
+    "opencv-python-headless>=5.0.0",
+    "miniaudio>=1.59",
+    "tiktoken>=0.9.0",
+    "sentencepiece>=0.2.0",
+]
+
+[tool.uv]
+python-preference = "only-managed"

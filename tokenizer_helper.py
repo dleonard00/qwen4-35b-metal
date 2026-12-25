@@ -38,9 +38,52 @@ def main():
     tok = load_qwen4_tokenizer(sys.argv[1])
     exact_lru: OrderedDict[str, list[int]] = OrderedDict()
     prefix_lru: OrderedDict[str, list[int]] = OrderedDict()
+    exact_chars = 0
+    prefix_chars = 0
+    MAX_EXACT_ENTRIES = 128
+    MAX_PREFIX_ENTRIES = 64
+    MAX_LRU_CHARS = 262144            # ~64K tokens; never pin 1M-token prompts in LRU!
+    MAX_EXACT_TOTAL_CHARS = 16 * 1024 * 1024
+    MAX_PREFIX_TOTAL_CHARS = 8 * 1024 * 1024
     TURN_SEP = "<|im_end|>\n<|im_start|>"
 
+    _EFFORT_ALIASES = {
+        "off": "off", "none": "off", "disabled": "off",
+        "low": "low", "minimal": "low",
+        "high": "high", "medium": "high", "moderate": "high",
+        "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh", "ultra": "xhigh",
+    }
+
+    def put_exact(key: str, val: list[int]) -> None:
+        nonlocal exact_chars
+        if len(key) > MAX_LRU_CHARS:
+            return
+        if key in exact_lru:
+            exact_lru.move_to_end(key)
+            return
+        exact_lru[key] = val
+        exact_chars += len(key)
+        while len(exact_lru) > MAX_EXACT_ENTRIES or exact_chars > MAX_EXACT_TOTAL_CHARS:
+            old_k, _ = exact_lru.popitem(last=False)
+            exact_chars -= len(old_k)
+
+    def put_prefix(key: str, val: list[int]) -> None:
+        nonlocal prefix_chars
+        if len(key) > MAX_LRU_CHARS:
+            return
+        if key in prefix_lru:
+            prefix_lru.move_to_end(key)
+            return
+        prefix_lru[key] = val
+        prefix_chars += len(key)
+        while len(prefix_lru) > MAX_PREFIX_ENTRIES or prefix_chars > MAX_PREFIX_TOTAL_CHARS:
+            old_k, _ = prefix_lru.popitem(last=False)
+            prefix_chars -= len(old_k)
+
     def encode_cached(prompt_str: str) -> list[int]:
+        if len(prompt_str) > MAX_LRU_CHARS:
+            return tok.encode(prompt_str, add_special_tokens=False)
+
         hit = exact_lru.get(prompt_str)
         if hit is not None:
             exact_lru.move_to_end(prompt_str)
@@ -49,7 +92,6 @@ def main():
         ids = None
         if len(prompt_str) >= 1024:
             # Move 37 R6: Two-Level Bit-Exact Prefix LRU (Level 1: <|im_end|> turn, Level 2: \n\n doc boundary!)
-            # Previously Level 2 was unreachable because every chat prompt ends with <|im_end|>\n<|im_start|>assistant!
             split_idx = prompt_str.rfind(TURN_SEP)
             turn_end = (split_idx + len("<|im_end|>")) if split_idx > 256 else -1
             # 1. Check Level-1 turn-boundary HIT first (multi-turn chat)
@@ -71,32 +113,86 @@ def main():
                     ids = p_ids2 + tok.encode(sfx2, add_special_tokens=False)
                 else:
                     p_ids2 = tok.encode(pfx2, add_special_tokens=False)
-                    prefix_lru[pfx2] = p_ids2
-                    if len(prefix_lru) > 64:
-                        prefix_lru.popitem(last=False)
+                    put_prefix(pfx2, p_ids2)
                     ids = p_ids2 + tok.encode(sfx2, add_special_tokens=False)
                 # Also cache Level-1 turn boundary for future multi-turn continuations (zero extra encode!)
                 if turn_end > cut + 2:
                     t_pfx = prompt_str[:turn_end]
                     if t_pfx not in prefix_lru:
-                        prefix_lru[t_pfx] = p_ids2 + tok.encode(prompt_str[cut + 2:turn_end], add_special_tokens=False)
-                        if len(prefix_lru) > 64:
-                            prefix_lru.popitem(last=False)
+                        put_prefix(t_pfx, p_ids2 + tok.encode(prompt_str[cut + 2:turn_end], add_special_tokens=False))
             elif ids is None and turn_end > 256:
                 pfx1 = prompt_str[:turn_end]
                 p_ids = tok.encode(pfx1, add_special_tokens=False)
-                prefix_lru[pfx1] = p_ids
-                if len(prefix_lru) > 64:
-                    prefix_lru.popitem(last=False)
+                put_prefix(pfx1, p_ids)
                 ids = p_ids + tok.encode(prompt_str[turn_end:], add_special_tokens=False)
 
         if ids is None:
             ids = tok.encode(prompt_str, add_special_tokens=False)
 
-        exact_lru[prompt_str] = ids
-        if len(exact_lru) > 128:
-            exact_lru.popitem(last=False)
+        put_exact(prompt_str, ids)
         return ids
+
+    def resolve_thinking_kwargs(body: dict, default_enable_thinking):
+        chat_kwargs = body.get("chat_template_kwargs")
+        if not isinstance(chat_kwargs, dict):
+            chat_kwargs = {}
+        enable_thinking = None
+        if "enable_thinking" in body and body["enable_thinking"] is not None:
+            enable_thinking = bool(body["enable_thinking"])
+        elif "enable_thinking" in chat_kwargs and chat_kwargs["enable_thinking"] is not None:
+            enable_thinking = bool(chat_kwargs["enable_thinking"])
+        elif isinstance(body.get("thinking"), dict):
+            t_type = body["thinking"].get("type")
+            if t_type == "enabled":
+                enable_thinking = True
+            elif t_type == "disabled":
+                enable_thinking = False
+        elif isinstance(body.get("thinking"), bool):
+            enable_thinking = body["thinking"]
+
+        raw_effort = body.get("reasoning_effort")
+        if raw_effort is None:
+            raw_effort = chat_kwargs.get("reasoning_effort")
+        if raw_effort is None and isinstance(body.get("reasoning"), dict):
+            raw_effort = body["reasoning"].get("effort")
+        reasoning_effort = None
+        if isinstance(raw_effort, str) and raw_effort.strip():
+            key = raw_effort.strip().lower()
+            reasoning_effort = _EFFORT_ALIASES.get(key, key)
+
+        if enable_thinking is None and reasoning_effort is None:
+            enable_thinking = default_enable_thinking
+
+        kw = {}
+        if enable_thinking is not None:
+            kw["enable_thinking"] = enable_thinking
+        if reasoning_effort is not None:
+            kw["reasoning_effort"] = reasoning_effort
+        if "preserve_thinking" in chat_kwargs and chat_kwargs["preserve_thinking"] is not None:
+            kw["preserve_thinking"] = bool(chat_kwargs["preserve_thinking"])
+        return kw
+
+    def normalize_tools(raw_tools):
+        if not isinstance(raw_tools, list) or not raw_tools:
+            return None
+        out = []
+        for t in raw_tools:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") == "function" and isinstance(t.get("function"), dict):
+                out.append(t)
+            elif "name" in t and "input_schema" in t:
+                out.append({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                    },
+                })
+            else:
+                out.append(t)
+        return out or None
 
     def parse_messages(raw_msgs, sys_val=None):
         messages = []
@@ -165,17 +261,13 @@ def main():
                 in_think = False
             elif ep == "anthropic":
                 max_tokens = int(body.get("max_tokens") or 512)
-                thinking_cfg = body.get("thinking")
-                if isinstance(thinking_cfg, dict):
-                    enable_thinking = (thinking_cfg.get("type") == "enabled")
-                else:
-                    enable_thinking = bool(body.get("enable_thinking", False))
-                tools = body.get("tools") or None
+                t_kw = resolve_thinking_kwargs(body, default_enable_thinking=False)
+                tools = normalize_tools(body.get("tools"))
                 messages = parse_messages(body.get("messages") or [], body.get("system"))
                 try:
                     prompt_str = tok.apply_chat_template(
                         messages, tokenize=False, add_generation_prompt=True,
-                        enable_thinking=enable_thinking, tools=tools,
+                        tools=tools, **t_kw,
                     )
                 except TypeError:
                     prompt_str = tok.apply_chat_template(
@@ -185,16 +277,13 @@ def main():
                 in_think = prompt_str.rstrip().endswith("<think>")
             else:
                 max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
-                enable_thinking = bool(body.get("enable_thinking", True))
-                chat_kwargs = body.get("chat_template_kwargs") or {}
-                if "enable_thinking" in chat_kwargs:
-                    enable_thinking = bool(chat_kwargs["enable_thinking"])
-                tools = body.get("tools") or None
+                t_kw = resolve_thinking_kwargs(body, default_enable_thinking=None)
+                tools = normalize_tools(body.get("tools"))
                 messages = parse_messages(body.get("messages") or [])
                 try:
                     prompt_str = tok.apply_chat_template(
                         messages, tokenize=False, add_generation_prompt=True,
-                        enable_thinking=enable_thinking, tools=tools,
+                        tools=tools, **t_kw,
                     )
                 except TypeError:
                     prompt_str = tok.apply_chat_template(
